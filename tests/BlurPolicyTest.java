@@ -10,6 +10,17 @@ public final class BlurPolicyTest {
     }
 
     public static void main(String[] args) {
+        check(BlurPolicy.blocksBlurForSurface(true, true, true, true),
+                "visible live surface must block");
+        check(!BlurPolicy.blocksBlurForSurface(true, false, true, true),
+                "retained but hidden surface must not block");
+        check(!BlurPolicy.blocksBlurForSurface(true, true, false, true),
+                "offscreen / zero-area surface must not block");
+        check(!BlurPolicy.blocksBlurForSurface(false, true, true, true),
+                "detached surface cannot block");
+        check(!BlurPolicy.blocksBlurForSurface(true, true, true, false),
+                "released surface cannot block");
+
         BlurPolicy p = new BlurPolicy();
         check(!p.allowBlur(), "startup must be opaque");
         near(p.opacity(0), 1f);

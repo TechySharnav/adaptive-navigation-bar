@@ -5,6 +5,7 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.ColorFilter;
 import android.graphics.Paint;
+import android.graphics.Path;
 import android.graphics.PixelFormat;
 import android.graphics.Rect;
 import android.graphics.drawable.Drawable;
@@ -22,6 +23,7 @@ import android.view.ViewTreeObserver;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.WeakHashMap;
 
 public final class AdaptiveNavigationBar {
     private static final String TAG = "AdaptiveNavBar";
@@ -32,6 +34,19 @@ public final class AdaptiveNavigationBar {
     private static volatile boolean unknownPlayer;
     private static volatile boolean bindingFailed;
     private static volatile Bindings bindings;
+    // Only capsules explicitly seen at the YouTube navigation bar call site.
+    // The shared glass drawable is also used by the miniplayer.
+    private static final WeakHashMap<Object, String> NAV_CAPSULES = new WeakHashMap<>();
+    private static final Paint GLASS_FALLBACK_PAINT = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private static final Rect VISIBLE_SURFACE_RECT = new Rect();
+    private static Field capsulePathField, capsuleViewField;
+    private static boolean loggedSoftwareGate, loggedWorkerGate;
+    private static Method appBackgroundColor;
+    private static boolean themeLookupDone;
+    private static String lastReason = "";
+    private static String lastGate = "";
+    private static int lastThemeColor;
+    private static boolean loggedThemeColor;
 
     private AdaptiveNavigationBar() {}
 
@@ -95,21 +110,48 @@ public final class AdaptiveNavigationBar {
         catch (ReflectiveOperationException | LinkageError e) { fail(e); return false; }
     }
 
-    /** NONE includes Shorts; never treat HIDDEN, inline, paused, or sliding as safe. */
-    private static boolean playerIdle() {
+    /** Never treat HIDDEN, inline, paused, or sliding as safe. */
+    private static String playerBlockReason() {
         Bindings b = bindings();
-        if (b == null || unknownPlayer) return false;
+        if (b == null) return "upstream binding unavailable";
         try {
             Object type = b.player.invoke(null);
-            return type instanceof Enum && "NONE".equals(((Enum<?>) type).name())
-                    && Boolean.FALSE.equals(b.shorts.invoke(null));
-        } catch (ReflectiveOperationException | LinkageError e) { fail(e); return false; }
+            if (!(type instanceof Enum)) return "unknown player state";
+            String name = ((Enum<?>) type).name();
+            if (unknownPlayer || !"NONE".equals(name)) return "player=" + name;
+            if (!Boolean.FALSE.equals(b.shorts.invoke(null))) return "Shorts open/unknown";
+            return null;
+        } catch (ReflectiveOperationException | LinkageError e) { fail(e); return "player binding failed"; }
+    }
+
+    private static String blockReason(View bar) {
+        if (!selected()) return "adaptive style not selected";
+        String playerReason = playerBlockReason();
+        if (playerReason != null) return playerReason;
+        if (bar == null) return "pivot not registered";
+        if (!bar.isAttachedToWindow() || !bar.isShown()) return "pivot not visible";
+        if (!bar.isHardwareAccelerated()) return "pivot not hardware accelerated";
+        return hasVisibleLiveSurface(bar.getRootView()) ? "visible live video surface" : null;
+    }
+
+    private static void observe(View bar, long now) {
+        String reason = blockReason(bar);
+        POLICY.observe(reason == null, now);
+        String status = reason == null
+                ? (POLICY.allowBlur() ? "blur allowed" : "waiting for idle settle")
+                : "opaque: " + reason;
+        if (!status.equals(lastReason)) {
+            lastReason = status;
+            Log.i(TAG, status);
+        }
     }
 
     /** Invoked before Morphe updates PlayerType, closing the gate on opening/sliding. */
     public static void playerChanging(String state) {
         if (!handlesRuntime()) return;
+        boolean wasUnknown = unknownPlayer;
         unknownPlayer = !"NONE".equals(state);
+        if (wasUnknown != unknownPlayer) Log.i(TAG, "Player state: " + state);
         if (unknownPlayer) POLICY.observe(false, SystemClock.uptimeMillis());
         View bar = pivot.get();
         if (bar != null) bar.postInvalidateOnAnimation();
@@ -117,18 +159,33 @@ public final class AdaptiveNavigationBar {
 
     /** The gate is queried in YouTube's native blur-drawing method. */
     public static boolean allowLegacyBlur(boolean hardwareAccelerated) {
-        if (!hardwareAccelerated) return false;
-        if (Looper.myLooper() != Looper.getMainLooper() || !selected() || !playerIdle()) {
-            POLICY.observe(false, SystemClock.uptimeMillis());
+        // A software or worker-thread query cannot authorize native blur, but
+        // also must not continuously reset the UI thread's idle cooldown.
+        if (!hardwareAccelerated) {
+            if (!loggedSoftwareGate) {
+                loggedSoftwareGate = true;
+                Log.i(TAG, "Native blur queried on software canvas; denied");
+            }
+            return false;
+        }
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            if (!loggedWorkerGate) {
+                loggedWorkerGate = true;
+                Log.i(TAG, "Native blur queried off main thread; denied");
+            }
             return false;
         }
         View bar = pivot.get();
-        if (bar == null || !bar.isAttachedToWindow() || !bar.isShown() || !bar.isHardwareAccelerated()
-                || hasLiveSurface(bar.getRootView())) {
-            POLICY.observe(false, SystemClock.uptimeMillis());
-            return false;
+        long now = SystemClock.uptimeMillis();
+        observe(bar, now);
+        boolean allowed = POLICY.allowBlur();
+        String gate = allowed ? "native blur gate: ON" : "native blur gate: OFF";
+        if (!gate.equals(lastGate)) {
+            lastGate = gate;
+            Log.i(TAG, gate);
         }
-        return POLICY.allowBlur();
+        if (bar != null && POLICY.needsFrame(now)) bar.postInvalidateOnAnimation();
+        return allowed;
     }
 
     /** Called from the bottom bar container hook, including activity recreation. */
@@ -158,12 +215,12 @@ public final class AdaptiveNavigationBar {
         if (pivot.get() == bar) return;
         POLICY.observe(false, SystemClock.uptimeMillis());
         pivot = new WeakReference<>(bar);
+        Log.i(TAG, "Registered navigation pivot id=" + bar.getId());
         final ViewTreeObserver.OnPreDrawListener listener = () -> {
             if (pivot.get() != bar || !bar.isAttachedToWindow()) return true;
             long now = SystemClock.uptimeMillis();
-            boolean safe = bar.isShown() && bar.isHardwareAccelerated() && playerIdle() && !hasLiveSurface(bar.getRootView());
-            POLICY.observe(safe, now);
-            // The glass drawable receives its own wrapped native background via wrapGlassBackground().
+            observe(bar, now);
+            // Glass opacity is applied by the capsule's dedicated paint hook.
             if (!glassEnabled() && bar.getWidth() >= bar.getHeight()) {
                 Drawable original = bar.getBackground();
                 if (!(original instanceof AdaptiveBackground)) {
@@ -192,41 +249,138 @@ public final class AdaptiveNavigationBar {
         bar.postInvalidateOnAnimation();
     }
 
-    /** Never redraw an attached live video surface in a second rendering pass. */
-    private static boolean hasLiveSurface(View node) {
-        if (node instanceof SurfaceView && node.isAttachedToWindow()) {
-            SurfaceView surface = (SurfaceView) node;
-            android.view.Surface target = surface.getHolder().getSurface();
-            if (target != null && target.isValid()) return true;
+    /**
+     * Retained but hidden/offscreen surfaces are common in a browsing activity.
+     * Player state still closes the gate even before a player is visible.
+     */
+    private static boolean hasVisibleLiveSurface(View node) {
+        if (node == null || !node.isAttachedToWindow() || node.getVisibility() != View.VISIBLE
+                || node.getWindowVisibility() != View.VISIBLE) return false;
+        if (node instanceof SurfaceView || node instanceof TextureView) {
+            boolean live;
+            if (node instanceof SurfaceView) {
+                android.view.Surface target = ((SurfaceView) node).getHolder().getSurface();
+                live = target != null && target.isValid();
+            } else {
+                live = ((TextureView) node).isAvailable();
+            }
+            boolean visibleArea = node.getWidth() > 0 && node.getHeight() > 0
+                    && node.getGlobalVisibleRect(VISIBLE_SURFACE_RECT);
+            if (BlurPolicy.blocksBlurForSurface(node.isAttachedToWindow(), node.isShown(), visibleArea, live)) {
+                return true;
+            }
         }
-        if (node instanceof TextureView && node.isAttachedToWindow()
-                && ((TextureView) node).isAvailable()) return true;
         if (node instanceof ViewGroup) {
             ViewGroup group = (ViewGroup) node;
             for (int i = 0; i < group.getChildCount(); i++) {
-                if (hasLiveSurface(group.getChildAt(i))) return true;
+                if (hasVisibleLiveSurface(group.getChildAt(i))) return true;
             }
         }
         return false;
     }
 
-    /** Preserves the native drawable within Morphe's existing rounded capsule clip. */
-    public static Drawable wrapGlassBackground(Drawable original) {
-        if (original == null || original instanceof AdaptiveBackground || !selected()) return original;
-        AdaptiveBackground wrapper = new AdaptiveBackground(original, pivot.get());
-        wrapper.activate();
-        return wrapper;
+    /**
+     * Called at the official navigation capsule's setAppBackground call site.
+     * Preserve the exact native drawable, including null and opaque colours:
+     * Morphe itself decides whether its native background can be drawn.
+     */
+    public static void registerGlassBackground(Object capsule, Drawable original) {
+        if (capsule == null || !selected()) return;
+        // Even a null drawable is useful information: the glass host may be
+        // drawing a backdrop instead of using YouTube's native blur drawable.
+        String type = original == null ? "null" : original.getClass().getName()
+                + " (opacity=" + original.getOpacity() + ")";
+        synchronized (NAV_CAPSULES) {
+            if (!type.equals(NAV_CAPSULES.put(capsule, type))) {
+                Log.i(TAG, "Navigation glass native background: " + type);
+            }
+        }
+    }
+
+    /**
+     * Run AFTER the upstream fill and sheen, BEFORE the selected-tab indicator
+     * and rim. This also works when DARK_PLAYER bypasses the native drawable or
+     * when upstream rejects a solid background. No other capsule is changed.
+     */
+    public static void drawGlassFallback(Object capsule, Canvas canvas) {
+        if (!handlesRuntime()) return;
+        synchronized (NAV_CAPSULES) {
+            if (!NAV_CAPSULES.containsKey(capsule)) return;
+        }
+        if (!selected()) return;
+        long now = SystemClock.uptimeMillis();
+        try {
+            if (capsuleViewField == null) {
+                capsuleViewField = capsule.getClass().getDeclaredField("view");
+                capsuleViewField.setAccessible(true);
+            }
+            View owner = (View) capsuleViewField.get(capsule);
+            // Do not style the vertical landscape navigation rail.
+            if (owner == null || owner.getWidth() < owner.getHeight()) return;
+            View bar = pivot.get();
+            if (bar == null || !bar.isAttachedToWindow()) {
+                registerPivot(owner);
+                bar = pivot.get();
+            }
+            observe(bar, now);
+            float opacity = POLICY.opacity(now);
+            if (opacity > 0f) {
+                if (capsulePathField == null) {
+                    capsulePathField = capsule.getClass().getDeclaredField("capsulePath");
+                    capsulePathField.setAccessible(true);
+                }
+                Path path = (Path) capsulePathField.get(capsule);
+                GLASS_FALLBACK_PAINT.setColor(themeColor(bar));
+                GLASS_FALLBACK_PAINT.setAlpha(Math.round(opacity * 255));
+                canvas.drawPath(path, GLASS_FALLBACK_PAINT);
+            }
+            if (POLICY.needsFrame(now)) {
+                owner.postInvalidateOnAnimation();
+                if (bar != null && bar != owner) bar.postInvalidateOnAnimation();
+            }
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
+            fail(e);
+        }
     }
 
     private static int themeColor(View owner) {
-        if (owner == null) return Color.BLACK;
+        // The same themed app background used by Morphe's OpaqueSystemBars.
+        if (!themeLookupDone) {
+            themeLookupDone = true;
+            try {
+                appBackgroundColor = Class.forName("app.morphe.extension.shared.theme.ThemeUtils")
+                        .getDeclaredMethod("getAppBackgroundColor");
+                appBackgroundColor.setAccessible(true);
+            } catch (ReflectiveOperationException | LinkageError e) {
+                Log.w(TAG, "ThemeUtils unavailable; using activity theme", e);
+            }
+        }
+        if (appBackgroundColor != null) {
+            try {
+                Object value = appBackgroundColor.invoke(null);
+                if (value instanceof Integer) return logThemeColor(((Integer) value) | 0xff000000);
+            } catch (ReflectiveOperationException | LinkageError e) {
+                Log.w(TAG, "ThemeUtils failed; using activity theme", e);
+                appBackgroundColor = null;
+            }
+        }
+        if (owner == null) return logThemeColor(Color.BLACK);
         TypedValue v = new TypedValue();
         if (owner.getContext().getTheme().resolveAttribute(android.R.attr.colorBackground, v, true)
                 && v.type >= TypedValue.TYPE_FIRST_COLOR_INT && v.type <= TypedValue.TYPE_LAST_COLOR_INT) {
-            return v.data | 0xff000000;
+            return logThemeColor(v.data | 0xff000000);
         }
         int night = owner.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
-        return night == Configuration.UI_MODE_NIGHT_YES ? 0xff101010 : Color.WHITE;
+        return logThemeColor(night == Configuration.UI_MODE_NIGHT_YES ? 0xff0f0f0f : Color.WHITE);
+    }
+
+    private static int logThemeColor(int color) {
+        if (!loggedThemeColor || color != lastThemeColor) {
+            loggedThemeColor = true;
+            lastThemeColor = color;
+            Log.i(TAG, "Opaque background: #" + Integer.toHexString(color));
+        }
+        return color;
     }
 
     /** Background only: existing icon states, padding, and glass decorations are untouched. */
@@ -251,11 +405,11 @@ public final class AdaptiveNavigationBar {
         @Override public void draw(Canvas canvas) {
             long now = SystemClock.uptimeMillis();
             // A late or unknown state also fails closed even between pre-draw callbacks.
-            if (!playerIdle()) POLICY.observe(false, now);
-            float opacity = POLICY.opacity(now);
-            if (original != null && opacity < 1f) original.draw(canvas);
             View view = owner.get();
             if (view == null) view = pivot.get();
+            observe(view, now);
+            float opacity = POLICY.opacity(now);
+            if (original != null && opacity < 1f) original.draw(canvas);
             paint.setColor(themeColor(view));
             paint.setAlpha(Math.round(opacity * drawableAlpha));
             if (paint.getAlpha() != 0) canvas.drawRect(getBounds(), paint);

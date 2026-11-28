@@ -10,6 +10,11 @@ public final class BlurPolicy {
     private float from = 1f, to = 1f;
     private long changedAt, duration = 1;
 
+    public static boolean blocksBlurForSurface(boolean attached, boolean shown,
+                                                boolean visibleArea, boolean live) {
+        return attached && shown && visibleArea && live;
+    }
+
     public synchronized void observe(boolean safe, long now) {
         if (!safe) {
             idleSince = -1;

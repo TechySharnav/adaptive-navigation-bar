@@ -8,9 +8,21 @@ Experimental, independent YouTube patch to use alongside **official Morphe Patch
 - Android 12 (API 31), 12L (32), and 13 (33). Android 11 and earlier, and Android 14 and later, retain upstream blur behaviour.
 - This is source code for an experimental build, not an already-compiled or device-tested APK or MPP. JVM policy tests were run successfully; the Android compiler, actual patch application, animation appearance and original crash still need testing.
 - The YouTube app version is governed by the official selected patches; use a version supported by your official Morphe bundle. The supplementary patch refuses to proceed if expected bytecode hooks or the official patch marker are absent.
-- Device rendering implementations can differ. This workaround deliberately disables blur if *any* attached live SurfaceView or TextureView exists in the root view tree. If YouTube retains one while you browse or uses inline previews, the bar will remain opaque rather than risk a crash.
-- The native blur switch is immediate. The outgoing animation is a fade from the unblurred native backdrop into solid theme colour, not a live blurred crossfade while video is active. The incoming animation fades the opaque layer away over native blur. The capsule's exterior stays transparent by design.
+- Device rendering implementations can differ. The revised guard blocks blur for a **visible, attached, live** SurfaceView or TextureView in the root view tree, rather than for hidden or offscreen retained surfaces. An active or unknown player state still blocks blur immediately, including before the surface becomes visible. Inline previews that expose a visible live surface also block blur.
+- The native blur switch is immediate. The outgoing animation is a fade from the unblurred native backdrop into solid theme colour, not a live blurred crossfade while video is active. The incoming animation fades the opaque layer away over native blur. The capsule's exterior stays transparent by design. The opaque fill uses Morphe's themed app background (`ThemeUtils.getAppBackgroundColor()`), including custom themes; if unavailable, it uses the activity background. It is composited over the glass tint and sheen, before the selection indicator and rim.
 - This does not guarantee crash-free behaviour, because player lifecycle events and graphics work can race. Back up your settings and keep access to a known-good official build.
+
+## Updating an existing repository
+
+Extract this revision over the existing repository (preserve its `.git` directory), then run:
+
+```cmd
+git add .
+git commit -m "Fix adaptive blur gate and use themed opaque background"
+git push
+```
+
+The workflow will build a fresh MPP. Replace the old local patch source with the new MPP, then patch a clean supported YouTube APK with both bundles as before.
 
 ## Build entirely with GitHub Actions
 
@@ -54,7 +66,7 @@ In Morphe Manager, add the built `.mpp` under **Patch sources > Add source > Loc
 - Restart YouTube if Morphe settings require it.
 - Do not install this over a previously patched APK using a different signature. Retain the existing installation and/or your original signing key/backup as appropriate.
 
-The custom patch's finalization runs after selected patches have executed. It amends the official extension's blur method and wraps only the native drawable, leaving the official layout, tabs, border and indicator intact. It does not include any of the other official patches.
+The custom patch's finalization runs after selected patches have executed. It amends the official extension's blur method and paints an animated theme-colour overlay inside registered navigation capsules, after their normal fill and sheen. The native glass drawable, layout, tabs, border, indicator and miniplayer glass remain intact; the ordinary non-glass bar retains its background wrapper. It does not include any of the other official patches.
 
 ## Behaviour and tests
 
@@ -66,20 +78,33 @@ The custom patch's finalization runs after selected patches have executed. It am
 | Drag player repeatedly and very slowly | Remain opaque |
 | Active miniplayer, even paused | Remain opaque |
 | Shorts and inline previews | Remain opaque |
-| Close player and release all video surfaces | 450ms settle, then 240ms ease-to-blur |
+| Close player and hide or release visible video surfaces | 450ms settle, then 240ms ease-to-blur |
 | Return to player mid-fade | Immediately stop native blur; reverse animation from current opacity |
 | Unrecognised player state | Stay opaque until known idle |
 | Light and dark theme | Theme-dependent solid background |
 | Android 14+ | No custom override |
 
-Test both regular and Glass navigation bars, light and dark themes, gesture and three-button navigation, and slow repeated player drags on actual Android 12/13 hardware. Check that inactive retained surfaces result in opaque rather than unexpected blur. Use logcat tag `AdaptiveNavBar` for extension binding problems and an AndroidRuntime crash trace if the original crash still occurs. If you hit a crash, uninstall or repatch **without** the adaptive patch rather than repeatedly triggering the unsafe rendering path.
+Test both regular and Glass navigation bars, light and dark themes, gesture and three-button navigation, and slow repeated player drags on actual Android 12/13 hardware. Check that hidden or offscreen retained surfaces do not unnecessarily block the blur, but a visible live surface always does.
+
+### Diagnose a bar that still looks solid
+
+With USB debugging and ADB, run:
+
+```cmd
+adb logcat -c
+adb logcat -s AdaptiveNavBar:I AndroidRuntime:E
+```
+
+Open YouTube on Home, disable inline video previews for the first test, wait two seconds, scroll a coloured thumbnail behind the capsule, open a video, then close the player. The logs identify the player/surface gate, whether the native blur query returns ON or OFF, the original glass backdrop drawable class and the resolved opaque colour. If the gate is ON but no blur appears, or there is no native blur query, the actual native backdrop needs investigation on that YouTube/device combination. A single screenshot cannot establish whether the native blur path is being called.
+
+Use an AndroidRuntime crash trace if the original crash still occurs. If you hit a crash, uninstall or repatch **without** the adaptive patch rather than repeatedly triggering the unsafe rendering path.
 
 ## Source
 
 - `AdaptiveNavigationBarPatch.kt`: bytecode hook and version/shape validation in a separate bundle.
 - `AdaptiveNavigationBar.java`: guarded player/surface and background management.
 - `BlurPolicy.java`: independent monotonic-clock state machine.
-- `tests/BlurPolicyTest.java`: tests covering startup, cooldown, immediate shutdown, opacity midpoint and animation reversal.
+- `tests/BlurPolicyTest.java`: tests covering visible versus retained surfaces, startup, cooldown, immediate shutdown, opacity midpoint and animation reversal.
 - `scripts/prepare-template.py`: adds the custom sources to the official GitHub build template.
 
 Animation constants are in `BlurPolicy.java`. The 450ms delay is a conservative starting point, not a device-measured safe threshold.

@@ -18,6 +18,8 @@ import com.android.tools.smali.dexlib2.iface.reference.FieldReference
 
 private const val NAV = "Lapp/morphe/extension/youtube/patches/NavigationBarPatch;"
 private const val GLASS = "Lapp/morphe/extension/youtube/patches/YouTubeGlassNavigationBar;"
+private const val CAPSULE = "Lapp/morphe/extension/shared/ui/glass/GlassCapsuleDrawable;"
+private const val CANVAS = "Landroid/graphics/Canvas;"
 private const val PLAYER = "Lapp/morphe/extension/youtube/shared/PlayerType;"
 private const val HELPER = "Lio/github/sharnavm/adaptivebars/AdaptiveNavigationBar;"
 private const val VIEW = "Landroid/view/View;"
@@ -38,6 +40,7 @@ val adaptiveNavigationBarPatch = patch(
         val nav = mutableClassDefBy(NAV)
         val glass = mutableClassDefBy(GLASS)
         val player = mutableClassDefBy(PLAYER)
+        val capsule = mutableClassDefBy(CAPSULE)
         val blur = nav.methods.singleOrNull {
             it.name == "useNavigationBarBlur" &&
                 it.parameterTypes.map { p -> p.toString() } == listOf("Z") && it.returnType == "Z"
@@ -54,6 +57,10 @@ val adaptiveNavigationBarPatch = patch(
             it.name == "hideNavigationBar" && it.parameterTypes.map { p -> p.toString() } == listOf(VIEW)
                 && it.returnType == "V"
         } ?: throw PatchException("Unsupported bottom bar container hook.")
+        val glassContainer = nav.methods.singleOrNull {
+            it.name == "setNavigationBarGlass" && it.parameterTypes.map { p -> p.toString() } == listOf(VIEW)
+                && it.returnType == "V"
+        } ?: throw PatchException("Unsupported glass container hook.")
         val pivot = nav.methods.singleOrNull {
             it.name == "getNavigationBarBottomPadding" &&
                 it.parameterTypes.map { p -> p.toString() } == listOf(VIEW, "I") && it.returnType == "I"
@@ -73,35 +80,85 @@ val adaptiveNavigationBarPatch = patch(
             throw PatchException("Morphe's legacy Android blur guard has changed. Review before proceeding.")
         }
 
+        // Register only navigation capsules, leaving the original native drawable
+        // and Morphe's own opaque / null drawable filtering intact.
         // Match the actual capsule-background call, not an obfuscated YouTube class.
         val glassCalls = glass.methods.flatMap { method ->
             method.implementation?.instructions?.mapIndexedNotNull { index, insn ->
                 val ref = (insn as? ReferenceInstruction)?.reference as? MethodReference
                 if (ref == null || ref.name != "setAppBackground" ||
-                    !ref.definingClass.endsWith("/GlassCapsuleDrawable;") ||
+                    ref.definingClass != CAPSULE ||
                     ref.parameterTypes.map { it.toString() } != listOf(DRAWABLE) ||
                     ref.returnType != "V") null
                 else {
                     val target = "${ref.definingClass}->${ref.name}($DRAWABLE)V"
                     // Capture the original invoke exactly (registers and range form).
-                    val (arg, originalCall) = when {
+                    val (registration, originalCall) = when {
                         insn is FiveRegisterInstruction && insn.opcode == Opcode.INVOKE_VIRTUAL &&
                             insn.registerCount == 2 -> {
-                            insn.registerD to "invoke-virtual {v${insn.registerC}, v${insn.registerD}}, $target"
+                            val args = "{v${insn.registerC}, v${insn.registerD}}"
+                            "invoke-static $args, $HELPER->registerGlassBackground(Ljava/lang/Object;$DRAWABLE)V" to
+                                "invoke-virtual $args, $target"
                         }
                         insn is RegisterRangeInstruction && insn.opcode == Opcode.INVOKE_VIRTUAL_RANGE &&
                             insn.registerCount == 2 -> {
                             val last = insn.startRegister + 1
-                            last to "invoke-virtual/range {v${insn.startRegister} .. v$last}, $target"
+                            val args = "{v${insn.startRegister} .. v$last}"
+                            "invoke-static/range $args, $HELPER->registerGlassBackground(Ljava/lang/Object;$DRAWABLE)V" to
+                                "invoke-virtual/range $args, $target"
                         }
                         else -> throw PatchException("Unexpected glass background invocation.")
                     }
-                    if (arg > 255) throw PatchException("Unsupported glass argument register.")
-                    Triple(method, index, arg to originalCall)
+                    Triple(method, index, registration to originalCall)
                 }
             } ?: emptyList()
         }
         if (glassCalls.isEmpty()) throw PatchException("Glass background hook missing; update custom patch.")
+
+        // Insert after the fill and sheen but before the indicator and rim. The
+        // shared drawable is also used by the miniplayer: the runtime hook only
+        // draws on instances registered by YouTubeGlassNavigationBar.
+        val capsuleDraw = capsule.methods.singleOrNull {
+            it.name == "draw" && it.parameterTypes.map { p -> p.toString() } == listOf(CANVAS)
+                && it.returnType == "V"
+        } ?: throw PatchException("Unsupported glass draw method.")
+        if (capsule.fields.none { it.name == "capsulePath" && it.type == "Landroid/graphics/Path;" } ||
+            capsule.fields.none { it.name == "view" && it.type == VIEW }) {
+            throw PatchException("Unsupported glass capsule shape.")
+        }
+        val drawBody = capsuleDraw.implementation ?: throw PatchException("Missing glass draw implementation.")
+        val indicatorCalls = drawBody.instructions.mapIndexedNotNull { index, insn ->
+            val ref = (insn as? ReferenceInstruction)?.reference as? MethodReference
+            if (ref?.definingClass == CAPSULE && ref.name == "drawIndicator" &&
+                ref.parameterTypes.map { it.toString() } == listOf(CANVAS) && ref.returnType == "V") index
+            else null
+        }
+        val indicatorIndex = indicatorCalls.singleOrNull()
+            ?: throw PatchException("Unexpected glass indicator rendering; review drawing order.")
+        val indicator = drawBody.instructions[indicatorIndex]
+        val indicatorTarget = "$CAPSULE->drawIndicator($CANVAS)V"
+        val (fallbackCall, originalIndicatorCall) = when {
+            indicator is FiveRegisterInstruction && indicator.registerCount == 2 &&
+                indicator.opcode in listOf(Opcode.INVOKE_DIRECT, Opcode.INVOKE_VIRTUAL) -> {
+                val invoke = if (indicator.opcode == Opcode.INVOKE_DIRECT) "invoke-direct" else "invoke-virtual"
+                val args = "{v${indicator.registerC}, v${indicator.registerD}}"
+                "invoke-static $args, $HELPER->drawGlassFallback(Ljava/lang/Object;$CANVAS)V" to
+                    "$invoke $args, $indicatorTarget"
+            }
+            indicator is RegisterRangeInstruction && indicator.registerCount == 2 &&
+                indicator.opcode in listOf(Opcode.INVOKE_DIRECT_RANGE, Opcode.INVOKE_VIRTUAL_RANGE) -> {
+                val invoke = if (indicator.opcode == Opcode.INVOKE_DIRECT_RANGE) "invoke-direct/range" else "invoke-virtual/range"
+                val args = "{v${indicator.startRegister} .. v${indicator.startRegister + 1}}"
+                "invoke-static/range $args, $HELPER->drawGlassFallback(Ljava/lang/Object;$CANVAS)V" to
+                    "$invoke $args, $indicatorTarget"
+            }
+            else -> throw PatchException("Unexpected glass indicator invocation.")
+        }
+        capsuleDraw.replaceInstruction(
+            indicatorIndex,
+            fallbackCall,
+        )
+        capsuleDraw.addInstructions(indicatorIndex + 1, originalIndicatorCall)
 
         // Only bypass the upstream policy on SDK 31–33. For all other versions,
         // jump into precisely the original method, preserving Morphe behavior.
@@ -118,24 +175,15 @@ val adaptiveNavigationBarPatch = patch(
             ExternalLabel("upstream", 0),
         )
         container.addInstructions(0, "invoke-static/range {p0 .. p0}, $HELPER->registerContainer($VIEW)V")
+        glassContainer.addInstructions(0, "invoke-static/range {p0 .. p0}, $HELPER->registerContainer($VIEW)V")
         pivot.addInstructions(0, "invoke-static/range {p0 .. p0}, $HELPER->registerPivot($VIEW)V")
         state.addInstructions(0, "invoke-static/range {p0 .. p0}, $HELPER->playerChanging(Ljava/lang/String;)V")
         glassCalls.groupBy { it.first }.forEach { (method, calls) ->
             calls.sortedByDescending { it.second }.forEach { (_, index, call) ->
-                val (arg, originalCall) = call
-                // Replace the original invocation in place to preserve its labels.
-                // Adding before it would allow an existing branch to skip the wrapper.
-                method.replaceInstruction(
-                    index,
-                    "invoke-static/range {v$arg .. v$arg}, $HELPER->wrapGlassBackground($DRAWABLE)$DRAWABLE",
-                )
-                method.addInstructions(
-                    index + 1,
-                    """
-                        move-result-object v$arg
-                        $originalCall
-                    """,
-                )
+                val (registration, originalCall) = call
+                // Preserve labels and original argument registers.
+                method.replaceInstruction(index, registration)
+                method.addInstructions(index + 1, originalCall)
             }
         }
     }
