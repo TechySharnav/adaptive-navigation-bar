@@ -28,7 +28,7 @@ private const val DRAWABLE = "Landroid/graphics/drawable/Drawable;"
 @Suppress("unused")
 val adaptiveNavigationBarPatch = patch(
     name = "Adaptive navigation bar blur (Android 12–13)",
-    description = "Experimental: restore blur only with no active video surface; fade to an opaque background when video opens. Requires Morphe's Navigation bar patch.",
+    description = "Experimental: restore browse blur including thumbnail previews; fade to the themed opaque background when the main player opens. Requires Morphe's Navigation bar patch.",
     default = false,
 ) {
     compatibleWith(Compatibility(name = "YouTube", packageName = "com.google.android.youtube"))

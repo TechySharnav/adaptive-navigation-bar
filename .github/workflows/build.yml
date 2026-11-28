@@ -64,9 +64,12 @@ jobs:
         run: |
           python3 - <<'PY'
           import glob, zipfile
+          from pathlib import Path
           bundles = glob.glob("toolchain/patches/build/libs/*.mpp")
-          if not bundles:
-              raise SystemExit("No .mpp built")
+          version = Path("VERSION").read_text().strip()
+          expected = f"patches-{version}.mpp"
+          if not any(Path(path).name == expected for path in bundles):
+              raise SystemExit(f"Missing versioned bundle {expected}; found {bundles}")
           for path in bundles:
               with zipfile.ZipFile(path) as archive:
                   names = archive.namelist()
@@ -83,4 +86,5 @@ jobs:
           path: |
             toolchain/patches/build/libs/*.mpp
             template-revision.txt
+            VERSION
           if-no-files-found: error

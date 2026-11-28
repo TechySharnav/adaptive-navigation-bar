@@ -14,10 +14,7 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
 import android.util.TypedValue;
-import android.view.SurfaceView;
-import android.view.TextureView;
 import android.view.View;
-import android.view.ViewGroup;
 import android.view.ViewTreeObserver;
 
 import java.lang.ref.WeakReference;
@@ -31,14 +28,13 @@ public final class AdaptiveNavigationBar {
     private static final String SHARED = "app.morphe.extension.youtube.shared.";
     private static final BlurPolicy POLICY = new BlurPolicy();
     private static volatile WeakReference<View> pivot = new WeakReference<>(null);
-    private static volatile boolean unknownPlayer;
+    private static volatile boolean pendingNonIdlePlayer;
     private static volatile boolean bindingFailed;
     private static volatile Bindings bindings;
     // Only capsules explicitly seen at the YouTube navigation bar call site.
     // The shared glass drawable is also used by the miniplayer.
     private static final WeakHashMap<Object, String> NAV_CAPSULES = new WeakHashMap<>();
     private static final Paint GLASS_FALLBACK_PAINT = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private static final Rect VISIBLE_SURFACE_RECT = new Rect();
     private static Field capsulePathField, capsuleViewField;
     private static boolean loggedSoftwareGate, loggedWorkerGate;
     private static Method appBackgroundColor;
@@ -110,7 +106,7 @@ public final class AdaptiveNavigationBar {
         catch (ReflectiveOperationException | LinkageError e) { fail(e); return false; }
     }
 
-    /** Never treat HIDDEN, inline, paused, or sliding as safe. */
+    /** Feed thumbnail playback is independent of the main watch/miniplayer state. */
     private static String playerBlockReason() {
         Bindings b = bindings();
         if (b == null) return "upstream binding unavailable";
@@ -118,7 +114,9 @@ public final class AdaptiveNavigationBar {
             Object type = b.player.invoke(null);
             if (!(type instanceof Enum)) return "unknown player state";
             String name = ((Enum<?>) type).name();
-            if (unknownPlayer || !"NONE".equals(name)) return "player=" + name;
+            if (!BlurPolicy.isMainPlayerIdle(name, pendingNonIdlePlayer)) {
+                return "player=" + name + (pendingNonIdlePlayer ? " (non-idle transition/state)" : "");
+            }
             if (!Boolean.FALSE.equals(b.shorts.invoke(null))) return "Shorts open/unknown";
             return null;
         } catch (ReflectiveOperationException | LinkageError e) { fail(e); return "player binding failed"; }
@@ -131,7 +129,11 @@ public final class AdaptiveNavigationBar {
         if (bar == null) return "pivot not registered";
         if (!bar.isAttachedToWindow() || !bar.isShown()) return "pivot not visible";
         if (!bar.isHardwareAccelerated()) return "pivot not hardware accelerated";
-        return hasVisibleLiveSurface(bar.getRootView()) ? "visible live video surface" : null;
+        // A live SurfaceView/TextureView is not itself a main-player signal.
+        // Feed previews have live surfaces even while PlayerType is NONE.
+        // Keep the main player and Shorts guards, including the early hook
+        // for opening/sliding, but never scan or block thumbnail surfaces.
+        return null;
     }
 
     private static void observe(View bar, long now) {
@@ -149,10 +151,10 @@ public final class AdaptiveNavigationBar {
     /** Invoked before Morphe updates PlayerType, closing the gate on opening/sliding. */
     public static void playerChanging(String state) {
         if (!handlesRuntime()) return;
-        boolean wasUnknown = unknownPlayer;
-        unknownPlayer = !"NONE".equals(state);
-        if (wasUnknown != unknownPlayer) Log.i(TAG, "Player state: " + state);
-        if (unknownPlayer) POLICY.observe(false, SystemClock.uptimeMillis());
+        boolean wasNonIdle = pendingNonIdlePlayer;
+        pendingNonIdlePlayer = !"NONE".equals(state);
+        if (wasNonIdle != pendingNonIdlePlayer) Log.i(TAG, "Player state: " + state);
+        if (pendingNonIdlePlayer) POLICY.observe(false, SystemClock.uptimeMillis());
         View bar = pivot.get();
         if (bar != null) bar.postInvalidateOnAnimation();
     }
@@ -247,36 +249,6 @@ public final class AdaptiveNavigationBar {
             }
         });
         bar.postInvalidateOnAnimation();
-    }
-
-    /**
-     * Retained but hidden/offscreen surfaces are common in a browsing activity.
-     * Player state still closes the gate even before a player is visible.
-     */
-    private static boolean hasVisibleLiveSurface(View node) {
-        if (node == null || !node.isAttachedToWindow() || node.getVisibility() != View.VISIBLE
-                || node.getWindowVisibility() != View.VISIBLE) return false;
-        if (node instanceof SurfaceView || node instanceof TextureView) {
-            boolean live;
-            if (node instanceof SurfaceView) {
-                android.view.Surface target = ((SurfaceView) node).getHolder().getSurface();
-                live = target != null && target.isValid();
-            } else {
-                live = ((TextureView) node).isAvailable();
-            }
-            boolean visibleArea = node.getWidth() > 0 && node.getHeight() > 0
-                    && node.getGlobalVisibleRect(VISIBLE_SURFACE_RECT);
-            if (BlurPolicy.blocksBlurForSurface(node.isAttachedToWindow(), node.isShown(), visibleArea, live)) {
-                return true;
-            }
-        }
-        if (node instanceof ViewGroup) {
-            ViewGroup group = (ViewGroup) node;
-            for (int i = 0; i < group.getChildCount(); i++) {
-                if (hasVisibleLiveSurface(group.getChildAt(i))) return true;
-            }
-        }
-        return false;
     }
 
     /**

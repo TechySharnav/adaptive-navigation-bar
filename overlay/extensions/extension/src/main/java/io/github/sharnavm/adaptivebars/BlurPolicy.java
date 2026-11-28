@@ -10,9 +10,11 @@ public final class BlurPolicy {
     private float from = 1f, to = 1f;
     private long changedAt, duration = 1;
 
-    public static boolean blocksBlurForSurface(boolean attached, boolean shown,
-                                                boolean visibleArea, boolean live) {
-        return attached && shown && visibleArea && live;
+    /** Allow feed previews without authorizing blur during any watch-player state. */
+    public static boolean isMainPlayerIdle(String playerType, boolean pendingNonIdlePlayer) {
+        // Only the explicit NONE state is eligible; unknown or transitioning
+        // players stay opaque even if the old reported state is still NONE.
+        return !pendingNonIdlePlayer && "NONE".equals(playerType);
     }
 
     public synchronized void observe(boolean safe, long now) {

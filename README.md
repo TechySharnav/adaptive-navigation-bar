@@ -1,5 +1,7 @@
 # Adaptive Navigation Bar
 
+**Bundle version: 1.0.1**
+
 Experimental, independent YouTube patch to use alongside **official Morphe Patches**. This is not an official Morphe project, fork, or replacement for the original bundle.
 
 ## Targets and limitations
@@ -8,7 +10,7 @@ Experimental, independent YouTube patch to use alongside **official Morphe Patch
 - Android 12 (API 31), 12L (32), and 13 (33). Android 11 and earlier, and Android 14 and later, retain upstream blur behaviour.
 - This is source code for an experimental build, not an already-compiled or device-tested APK or MPP. JVM policy tests were run successfully; the Android compiler, actual patch application, animation appearance and original crash still need testing.
 - The YouTube app version is governed by the official selected patches; use a version supported by your official Morphe bundle. The supplementary patch refuses to proceed if expected bytecode hooks or the official patch marker are absent.
-- Device rendering implementations can differ. The revised guard blocks blur for a **visible, attached, live** SurfaceView or TextureView in the root view tree, rather than for hidden or offscreen retained surfaces. An active or unknown player state still blocks blur immediately, including before the surface becomes visible. Inline previews that expose a visible live surface also block blur.
+- Device rendering implementations can differ. From v1.0.1, feed thumbnail previews no longer block blur merely because they use a live SurfaceView or TextureView. Blur is allowed when Morphe reports `PlayerType.NONE`, Shorts is closed, and the hardware-rendered navigation bar is visible. Any active, sliding, hidden, or unknown main player state still blocks blur immediately, including before the main player becomes visible. The early player-state hook and 450ms settle delay are retained.
 - The native blur switch is immediate. The outgoing animation is a fade from the unblurred native backdrop into solid theme colour, not a live blurred crossfade while video is active. The incoming animation fades the opaque layer away over native blur. The capsule's exterior stays transparent by design. The opaque fill uses Morphe's themed app background (`ThemeUtils.getAppBackgroundColor()`), including custom themes; if unavailable, it uses the activity background. It is composited over the glass tint and sheen, before the selection indicator and rim.
 - This does not guarantee crash-free behaviour, because player lifecycle events and graphics work can race. Back up your settings and keep access to a known-good official build.
 
@@ -18,19 +20,19 @@ Extract this revision over the existing repository (preserve its `.git` director
 
 ```cmd
 git add .
-git commit -m "Fix adaptive blur gate and use themed opaque background"
+git commit -m "fix: Allow thumbnail previews with adaptive blur (v1.0.1)"
 git push
 ```
 
-The workflow will build a fresh MPP. Replace the old local patch source with the new MPP, then patch a clean supported YouTube APK with both bundles as before.
+The workflow will build `patches-1.0.1.mpp`. The repository-owned `VERSION` file sets the bundle version in the Gradle template on every build, and the workflow checks the generated filename against that version. Replace the old local patch source with the new MPP, then patch a clean supported YouTube APK with both bundles as before.
 
 ## Build entirely with GitHub Actions
 
 1. Create a new, empty repository on GitHub (private is fine) with default branch `main`.
-2. Extract this ZIP. Upload **all contents**, including the hidden `.github` folder, to that repository. The repository root must contain `README.md`, `overlay/`, `tests/`, `scripts/` and `.github/workflows/build.yml`.
+2. Extract this ZIP. Upload **all contents**, including the hidden `.github` folder, to that repository. The repository root must contain `README.md`, `VERSION`, `overlay/`, `tests/`, `scripts/` and `.github/workflows/build.yml`.
 3. The workflow runs on pushes to main. You can also go to **Actions > Build adaptive navigation bar patch > Run workflow**.
 4. The workflow downloads a clean official Morphe patches template, installs JDK 21, runs the policy tests, copies in the custom source, removes example sources, preserves injected method names with ProGuard rules, then executes `./gradlew :patches:buildAndroid --no-daemon --stacktrace`.
-5. When successful, the run has an artifact called **adaptive-navigation-bar**. Download and extract it; it contains the `.mpp` and the template revision used for that build. This workflow creates artifacts, not public GitHub releases.
+5. When successful, the run has an artifact called **adaptive-navigation-bar**. Download and extract it; it contains the `.mpp`, `VERSION`, and the template revision used for that build. This workflow creates artifacts, not public GitHub releases.
 
 No local Gradle or Android SDK is necessary. The workflow records the template SHA; after your first successful build, pin that SHA as the workflow dispatch input (or edit the main default) for reproducibility.
 
@@ -73,18 +75,18 @@ The custom patch's finalization runs after selected patches have executed. It am
 | Scenario | Expected result |
 | --- | --- |
 | Cold start | Solid background until the clear interval ends |
-| Home, search, subscriptions without live video surfaces | Blur |
+| Home, search, subscriptions (including autoplaying thumbnail previews) | Blur while main player is idle |
 | Open or pause a video | Immediate native blur off; 160ms ease-to-opaque |
 | Drag player repeatedly and very slowly | Remain opaque |
 | Active miniplayer, even paused | Remain opaque |
-| Shorts and inline previews | Remain opaque |
-| Close player and hide or release visible video surfaces | 450ms settle, then 240ms ease-to-blur |
+| Shorts | Remain opaque |
+| Close main player (even if a thumbnail preview continues) | 450ms settle, then 240ms ease-to-blur |
 | Return to player mid-fade | Immediately stop native blur; reverse animation from current opacity |
 | Unrecognised player state | Stay opaque until known idle |
 | Light and dark theme | Theme-dependent solid background |
 | Android 14+ | No custom override |
 
-Test both regular and Glass navigation bars, light and dark themes, gesture and three-button navigation, and slow repeated player drags on actual Android 12/13 hardware. Check that hidden or offscreen retained surfaces do not unnecessarily block the blur, but a visible live surface always does.
+Test both regular and Glass navigation bars, light and dark themes, gesture and three-button navigation, and slow repeated player drags on actual Android 12/13 hardware. Check that toggling feed thumbnail previews does not interrupt blur while the main player is idle, then verify repeated transitions into and out of the miniplayer. If the main player is open or its state is unknown, the bar must remain opaque regardless of feed previews.
 
 ### Diagnose a bar that still looks solid
 
@@ -95,17 +97,17 @@ adb logcat -c
 adb logcat -s AdaptiveNavBar:I AndroidRuntime:E
 ```
 
-Open YouTube on Home, disable inline video previews for the first test, wait two seconds, scroll a coloured thumbnail behind the capsule, open a video, then close the player. The logs identify the player/surface gate, whether the native blur query returns ON or OFF, the original glass backdrop drawable class and the resolved opaque colour. If the gate is ON but no blur appears, or there is no native blur query, the actual native backdrop needs investigation on that YouTube/device combination. A single screenshot cannot establish whether the native blur path is being called.
+Open YouTube on Home with inline video previews enabled, wait two seconds, scroll through thumbnails while they autoplay, open a video, drag into the miniplayer, then close the player. The logs identify the main-player/Shorts gate, whether the native blur query returns ON or OFF, the original glass backdrop drawable class and the resolved opaque colour. If the gate is ON but no blur appears, or there is no native blur query, the actual native backdrop needs investigation on that YouTube/device combination. A single screenshot cannot establish whether the native blur path is being called.
 
 Use an AndroidRuntime crash trace if the original crash still occurs. If you hit a crash, uninstall or repatch **without** the adaptive patch rather than repeatedly triggering the unsafe rendering path.
 
 ## Source
 
 - `AdaptiveNavigationBarPatch.kt`: bytecode hook and version/shape validation in a separate bundle.
-- `AdaptiveNavigationBar.java`: guarded player/surface and background management.
+- `AdaptiveNavigationBar.java`: guarded main-player state and background management.
 - `BlurPolicy.java`: independent monotonic-clock state machine.
-- `tests/BlurPolicyTest.java`: tests covering visible versus retained surfaces, startup, cooldown, immediate shutdown, opacity midpoint and animation reversal.
-- `scripts/prepare-template.py`: adds the custom sources to the official GitHub build template.
+- `tests/BlurPolicyTest.java`: tests covering idle browsing with previews, main-player opening/transition states, unknown states, startup, cooldown, immediate shutdown, opacity midpoint and animation reversal.
+- `scripts/prepare-template.py`: adds the custom sources to the official GitHub build template and sets its Gradle version from `VERSION`.
 
 Animation constants are in `BlurPolicy.java`. The 450ms delay is a conservative starting point, not a device-measured safe threshold.
 

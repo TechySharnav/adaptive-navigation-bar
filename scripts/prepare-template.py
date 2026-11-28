@@ -2,6 +2,7 @@
 """Apply this repository's source to a clean Morphe template checkout."""
 from pathlib import Path
 import os
+import re
 import shutil
 import sys
 
@@ -9,6 +10,19 @@ root = Path(__file__).resolve().parents[1]
 template = Path(sys.argv[1]).resolve()
 if not (template / "settings.gradle.kts").is_file():
     raise SystemExit("Expected a clean checkout of MorpheApp/morphe-patches-template")
+# Own the bundle version independently of the downloaded template.
+version = (root / "VERSION").read_text().strip()
+if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+    raise SystemExit(f"Invalid patch version: {version}")
+properties = template / "gradle.properties"
+if not properties.is_file():
+    raise SystemExit("Missing template gradle.properties")
+updated, count = re.subn(r"(?m)^[ \t]*version[ \t]*=[^\r\n]*$", f"version = {version}", properties.read_text())
+if count != 1:
+    raise SystemExit("Template version property missing or duplicated")
+properties.write_text(updated)
+print(f"Patch bundle version: {version}")
+
 # Remove sample application patches and extensions only from the disposable
 # checked-out template, retaining its patch-list generation utilities.
 patch_root = template / "patches/src/main/kotlin"
