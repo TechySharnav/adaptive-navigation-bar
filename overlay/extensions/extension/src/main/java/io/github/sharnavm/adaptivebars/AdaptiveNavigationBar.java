@@ -29,6 +29,7 @@ public final class AdaptiveNavigationBar {
     private static final BlurPolicy POLICY = new BlurPolicy();
     private static volatile WeakReference<View> pivot = new WeakReference<>(null);
     private static volatile boolean pendingNonIdlePlayer;
+    private static volatile String lastPlayerEvent = "";
     private static volatile boolean bindingFailed;
     private static volatile Bindings bindings;
     // Only capsules explicitly seen at the YouTube navigation bar call site.
@@ -106,7 +107,7 @@ public final class AdaptiveNavigationBar {
         catch (ReflectiveOperationException | LinkageError e) { fail(e); return false; }
     }
 
-    /** Feed thumbnail playback is independent of the main watch/miniplayer state. */
+    /** Feed playback (INLINE_MINIMAL) is allowed; watch-player transitions are not. */
     private static String playerBlockReason() {
         Bindings b = bindings();
         if (b == null) return "upstream binding unavailable";
@@ -130,7 +131,7 @@ public final class AdaptiveNavigationBar {
         if (!bar.isAttachedToWindow() || !bar.isShown()) return "pivot not visible";
         if (!bar.isHardwareAccelerated()) return "pivot not hardware accelerated";
         // A live SurfaceView/TextureView is not itself a main-player signal.
-        // Feed previews have live surfaces even while PlayerType is NONE.
+        // Feed previews may report PlayerType.INLINE_MINIMAL or NONE.
         // Keep the main player and Shorts guards, including the early hook
         // for opening/sliding, but never scan or block thumbnail surfaces.
         return null;
@@ -151,10 +152,16 @@ public final class AdaptiveNavigationBar {
     /** Invoked before Morphe updates PlayerType, closing the gate on opening/sliding. */
     public static void playerChanging(String state) {
         if (!handlesRuntime()) return;
-        boolean wasNonIdle = pendingNonIdlePlayer;
-        pendingNonIdlePlayer = !"NONE".equals(state);
-        if (wasNonIdle != pendingNonIdlePlayer) Log.i(TAG, "Player state: " + state);
-        if (pendingNonIdlePlayer) POLICY.observe(false, SystemClock.uptimeMillis());
+        // Use exactly the same allowlist as the reported-state check: the
+        // early callback must not disable blur on NONE <-> INLINE_MINIMAL.
+        boolean blocking = !BlurPolicy.isBrowsePlayerState(state);
+        pendingNonIdlePlayer = blocking;
+        if (blocking) POLICY.observe(false, SystemClock.uptimeMillis());
+        String event = String.valueOf(state);
+        if (!event.equals(lastPlayerEvent)) {
+            lastPlayerEvent = event;
+            Log.i(TAG, "Player state: " + event + (blocking ? " (blocks blur)" : " (browse)"));
+        }
         View bar = pivot.get();
         if (bar != null) bar.postInvalidateOnAnimation();
     }

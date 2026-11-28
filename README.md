@@ -1,6 +1,6 @@
 # Adaptive Navigation Bar
 
-**Bundle version: 1.0.1**
+**Bundle version: 1.0.2**
 
 Experimental, independent YouTube patch to use alongside **official Morphe Patches**. This is not an official Morphe project, fork, or replacement for the original bundle.
 
@@ -10,7 +10,7 @@ Experimental, independent YouTube patch to use alongside **official Morphe Patch
 - Android 12 (API 31), 12L (32), and 13 (33). Android 11 and earlier, and Android 14 and later, retain upstream blur behaviour.
 - This is source code for an experimental build, not an already-compiled or device-tested APK or MPP. JVM policy tests were run successfully; the Android compiler, actual patch application, animation appearance and original crash still need testing.
 - The YouTube app version is governed by the official selected patches; use a version supported by your official Morphe bundle. The supplementary patch refuses to proceed if expected bytecode hooks or the official patch marker are absent.
-- Device rendering implementations can differ. From v1.0.1, feed thumbnail previews no longer block blur merely because they use a live SurfaceView or TextureView. Blur is allowed when Morphe reports `PlayerType.NONE`, Shorts is closed, and the hardware-rendered navigation bar is visible. Any active, sliding, hidden, or unknown main player state still blocks blur immediately, including before the main player becomes visible. The early player-state hook and 450ms settle delay are retained.
+- Device rendering implementations can differ. Feed thumbnail previews no longer block blur merely because they use a live SurfaceView or TextureView. In v1.0.2, both the early player-state callback and the ongoing state check explicitly allow `PlayerType.NONE` and `PlayerType.INLINE_MINIMAL` (Home feed playback). Blur is allowed in these states if Shorts is closed and the hardware-rendered navigation bar is visible. Any active, sliding, hidden, or unknown main player state still blocks blur immediately, including before the main player becomes visible. The early player-state hook and 450ms settle delay are retained.
 - The native blur switch is immediate. The outgoing animation is a fade from the unblurred native backdrop into solid theme colour, not a live blurred crossfade while video is active. The incoming animation fades the opaque layer away over native blur. The capsule's exterior stays transparent by design. The opaque fill uses Morphe's themed app background (`ThemeUtils.getAppBackgroundColor()`), including custom themes; if unavailable, it uses the activity background. It is composited over the glass tint and sheen, before the selection indicator and rim.
 - This does not guarantee crash-free behaviour, because player lifecycle events and graphics work can race. Back up your settings and keep access to a known-good official build.
 
@@ -20,11 +20,11 @@ Extract this revision over the existing repository (preserve its `.git` director
 
 ```cmd
 git add .
-git commit -m "fix: Allow thumbnail previews with adaptive blur (v1.0.1)"
+git commit -m "fix: Allow INLINE_MINIMAL feed player state (v1.0.2)"
 git push
 ```
 
-The workflow will build `patches-1.0.1.mpp`. The repository-owned `VERSION` file sets the bundle version in the Gradle template on every build, and the workflow checks the generated filename against that version. Replace the old local patch source with the new MPP, then patch a clean supported YouTube APK with both bundles as before.
+The workflow will build `patches-1.0.2.mpp`. The repository-owned `VERSION` file sets the bundle version in the Gradle template on every build, and the workflow checks the generated filename against that version. Replace the old local patch source with the new MPP, then patch a clean supported YouTube APK with both bundles as before.
 
 ## Build entirely with GitHub Actions
 
@@ -97,7 +97,7 @@ adb logcat -c
 adb logcat -s AdaptiveNavBar:I AndroidRuntime:E
 ```
 
-Open YouTube on Home with inline video previews enabled, wait two seconds, scroll through thumbnails while they autoplay, open a video, drag into the miniplayer, then close the player. The logs identify the main-player/Shorts gate, whether the native blur query returns ON or OFF, the original glass backdrop drawable class and the resolved opaque colour. If the gate is ON but no blur appears, or there is no native blur query, the actual native backdrop needs investigation on that YouTube/device combination. A single screenshot cannot establish whether the native blur path is being called.
+Open YouTube on Home with inline video previews enabled, wait two seconds, scroll through thumbnails while they autoplay, open a video, drag into the miniplayer, then close the player. The logs identify the exact player-state changes (including `NONE` / `INLINE_MINIMAL`), the main-player/Shorts gate, whether the native blur query returns ON or OFF, the original glass backdrop drawable class and the resolved opaque colour. If the gate is ON but no blur appears, or there is no native blur query, the actual native backdrop needs investigation on that YouTube/device combination. A single screenshot cannot establish whether the native blur path is being called.
 
 Use an AndroidRuntime crash trace if the original crash still occurs. If you hit a crash, uninstall or repatch **without** the adaptive patch rather than repeatedly triggering the unsafe rendering path.
 
@@ -106,7 +106,7 @@ Use an AndroidRuntime crash trace if the original crash still occurs. If you hit
 - `AdaptiveNavigationBarPatch.kt`: bytecode hook and version/shape validation in a separate bundle.
 - `AdaptiveNavigationBar.java`: guarded main-player state and background management.
 - `BlurPolicy.java`: independent monotonic-clock state machine.
-- `tests/BlurPolicyTest.java`: tests covering idle browsing with previews, main-player opening/transition states, unknown states, startup, cooldown, immediate shutdown, opacity midpoint and animation reversal.
+- `tests/BlurPolicyTest.java`: tests covering `NONE` / `INLINE_MINIMAL` transitions in both early and reported state checks, main-player opening/transition states, unknown states, startup, cooldown, immediate shutdown, opacity midpoint and animation reversal.
 - `scripts/prepare-template.py`: adds the custom sources to the official GitHub build template and sets its Gradle version from `VERSION`.
 
 Animation constants are in `BlurPolicy.java`. The 450ms delay is a conservative starting point, not a device-measured safe threshold.

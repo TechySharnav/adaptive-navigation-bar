@@ -10,11 +10,14 @@ public final class BlurPolicy {
     private float from = 1f, to = 1f;
     private long changedAt, duration = 1;
 
-    /** Allow feed previews without authorizing blur during any watch-player state. */
+    /** Morphe v2.4.0: INLINE_MINIMAL is playback in the Home feed. */
+    public static boolean isBrowsePlayerState(String playerType) {
+        return "NONE".equals(playerType) || "INLINE_MINIMAL".equals(playerType);
+    }
+
+    /** Allow browsing and feed previews, but not an opening or active watch player. */
     public static boolean isMainPlayerIdle(String playerType, boolean pendingNonIdlePlayer) {
-        // Only the explicit NONE state is eligible; unknown or transitioning
-        // players stay opaque even if the old reported state is still NONE.
-        return !pendingNonIdlePlayer && "NONE".equals(playerType);
+        return !pendingNonIdlePlayer && isBrowsePlayerState(playerType);
     }
 
     public synchronized void observe(boolean safe, long now) {

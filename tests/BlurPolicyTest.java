@@ -10,13 +10,20 @@ public final class BlurPolicyTest {
     }
 
     public static void main(String[] args) {
-        check(BlurPolicy.isMainPlayerIdle("NONE", false),
-                "browsing, including inline thumbnail playback, is eligible");
-        check(!BlurPolicy.isMainPlayerIdle("NONE", true),
-                "early non-idle event blocks even before reported state changes");
+        for (String state : new String[]{"NONE", "INLINE_MINIMAL"}) {
+            check(BlurPolicy.isBrowsePlayerState(state), "allow early browse callback: " + state);
+            check(BlurPolicy.isMainPlayerIdle(state, false), "allow reported browse state: " + state);
+            check(!BlurPolicy.isMainPlayerIdle(state, true),
+                    "early non-idle event blocks before reported state changes: " + state);
+        }
         for (String state : new String[]{"HIDDEN", "WATCH_WHILE_MAXIMIZED",
                 "WATCH_WHILE_MINIMIZED", "WATCH_WHILE_FULLSCREEN",
-                "WATCH_WHILE_SLIDING_MINIMIZED_MAXIMIZED", "UNKNOWN", null}) {
+                "WATCH_WHILE_SLIDING_MINIMIZED_MAXIMIZED",
+                "WATCH_WHILE_SLIDING_MAXIMIZED_FULLSCREEN",
+                "WATCH_WHILE_SLIDING_MINIMIZED_DISMISSED",
+                "WATCH_WHILE_SLIDING_FULLSCREEN_DISMISSED",
+                "WATCH_WHILE_PICTURE_IN_PICTURE", "VIRTUAL_REALITY_FULLSCREEN", "UNKNOWN", null}) {
+            check(!BlurPolicy.isBrowsePlayerState(state), "block early callback: " + state);
             check(!BlurPolicy.isMainPlayerIdle(state, false),
                     "active, sliding or unknown player must block: " + state);
         }
@@ -26,7 +33,8 @@ public final class BlurPolicyTest {
         near(p.opacity(0), 1f);
         p.observe(true, 0);
         check(p.needsFrame(0), "must schedule settle frames");
-        p.observe(true, 449);
+        // A feed preview starting during startup must not restart settling.
+        p.observe(BlurPolicy.isMainPlayerIdle("INLINE_MINIMAL", false), 449);
         check(!p.allowBlur(), "must wait full idle interval");
         p.observe(true, 450);
         check(p.allowBlur(), "clear for 450ms");
@@ -34,16 +42,24 @@ public final class BlurPolicyTest {
         near(p.opacity(570), 0.5f);
         near(p.opacity(690), 0f);
 
-        // Thumbnail previews start and stop while the main player stays NONE.
-        // The idle classification is independent of view/surface lifecycle.
-        for (long time : new long[]{691, 692, 699}) {
-            p.observe(BlurPolicy.isMainPlayerIdle("NONE", false), time);
-            check(p.allowBlur(), "thumbnail activity must not restart the cooldown");
+        // Thumbnail playback switches NONE -> INLINE_MINIMAL -> NONE.
+        // Test the exact early callback classification as well as the
+        // reported state, not just synthetic idle observations.
+        long time = 691;
+        String previous = "NONE";
+        for (String state : new String[]{"INLINE_MINIMAL", "NONE", "INLINE_MINIMAL"}) {
+            boolean blocking = !BlurPolicy.isBrowsePlayerState(state);
+            p.observe(BlurPolicy.isMainPlayerIdle(previous, blocking), time);
+            p.observe(BlurPolicy.isMainPlayerIdle(state, blocking), time);
+            check(p.allowBlur(), "feed-state change must not restart the cooldown");
             near(p.opacity(time), 0f);
+            previous = state;
+            time++;
         }
 
         // Closing the native blur gate must not wait for the animation.
-        p.observe(BlurPolicy.isMainPlayerIdle("NONE", true), 700);
+        boolean opening = !BlurPolicy.isBrowsePlayerState("WATCH_WHILE_MAXIMIZED");
+        p.observe(BlurPolicy.isMainPlayerIdle("INLINE_MINIMAL", opening), 700);
         check(!p.allowBlur(), "unsafe state immediately closes gate");
         near(p.opacity(700), 0f);
         near(p.opacity(780), 0.5f);
@@ -58,7 +74,7 @@ public final class BlurPolicyTest {
         p.observe(true, 1350);
         p.observe(true, 1799);
         check(!p.allowBlur(), "cooldown must restart");
-        p.observe(true, 1800);
+        p.observe(BlurPolicy.isMainPlayerIdle("INLINE_MINIMAL", false), 1800);
         check(p.allowBlur(), "cooldown finished");
         float before = p.opacity(1900);
         p.observe(false, 1900);
