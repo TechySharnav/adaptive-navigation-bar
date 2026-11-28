@@ -2,7 +2,7 @@ package io.github.sharnavm.adaptivebars
 
 import app.morphe.patcher.extensions.InstructionExtensions.addInstructions
 import app.morphe.patcher.extensions.InstructionExtensions.addInstructionsWithLabels
-import app.morphe.patcher.extensions.InstructionExtensions.addInstructionsAtControlFlowLabel
+import app.morphe.patcher.extensions.InstructionExtensions.replaceInstruction
 import app.morphe.patcher.patch.Compatibility
 import app.morphe.patcher.patch.PatchException
 import app.morphe.patcher.patch.mutableClassDefBy
@@ -82,13 +82,22 @@ val adaptiveNavigationBarPatch = patch(
                     ref.parameterTypes.map { it.toString() } != listOf(DRAWABLE) ||
                     ref.returnType != "V") null
                 else {
-                    val arg = when (insn) {
-                        is FiveRegisterInstruction -> insn.registerD
-                        is RegisterRangeInstruction -> insn.startRegister + 1
+                    val target = "${ref.definingClass}->${ref.name}($DRAWABLE)V"
+                    // Capture the original invoke exactly (registers and range form).
+                    val (arg, originalCall) = when {
+                        insn is FiveRegisterInstruction && insn.opcode == Opcode.INVOKE_VIRTUAL &&
+                            insn.registerCount == 2 -> {
+                            insn.registerD to "invoke-virtual {v${insn.registerC}, v${insn.registerD}}, $target"
+                        }
+                        insn is RegisterRangeInstruction && insn.opcode == Opcode.INVOKE_VIRTUAL_RANGE &&
+                            insn.registerCount == 2 -> {
+                            val last = insn.startRegister + 1
+                            last to "invoke-virtual/range {v${insn.startRegister} .. v$last}, $target"
+                        }
                         else -> throw PatchException("Unexpected glass background invocation.")
                     }
                     if (arg > 255) throw PatchException("Unsupported glass argument register.")
-                    Triple(method, index, arg)
+                    Triple(method, index, arg to originalCall)
                 }
             } ?: emptyList()
         }
@@ -112,12 +121,19 @@ val adaptiveNavigationBarPatch = patch(
         pivot.addInstructions(0, "invoke-static/range {p0 .. p0}, $HELPER->registerPivot($VIEW)V")
         state.addInstructions(0, "invoke-static/range {p0 .. p0}, $HELPER->playerChanging(Ljava/lang/String;)V")
         glassCalls.groupBy { it.first }.forEach { (method, calls) ->
-            calls.sortedByDescending { it.second }.forEach { (_, index, arg) ->
-                method.addInstructionsAtControlFlowLabel(
+            calls.sortedByDescending { it.second }.forEach { (_, index, call) ->
+                val (arg, originalCall) = call
+                // Replace the original invocation in place to preserve its labels.
+                // Adding before it would allow an existing branch to skip the wrapper.
+                method.replaceInstruction(
                     index,
+                    "invoke-static/range {v$arg .. v$arg}, $HELPER->wrapGlassBackground($DRAWABLE)$DRAWABLE",
+                )
+                method.addInstructions(
+                    index + 1,
                     """
-                        invoke-static/range {v$arg .. v$arg}, $HELPER->wrapGlassBackground($DRAWABLE)$DRAWABLE
                         move-result-object v$arg
+                        $originalCall
                     """,
                 )
             }
