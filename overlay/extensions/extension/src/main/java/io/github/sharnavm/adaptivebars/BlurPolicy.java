@@ -10,7 +10,7 @@ public final class BlurPolicy {
     private float from = 1f, to = 1f;
     private long changedAt, duration = 1;
 
-    /** Morphe v2.4.0: INLINE_MINIMAL is playback in the Home feed. */
+    /** Morphe v2.4.0/v2.5.0: INLINE_MINIMAL is playback in the Home feed. */
     public static boolean isBrowsePlayerState(String playerType) {
         return "NONE".equals(playerType) || "INLINE_MINIMAL".equals(playerType);
     }

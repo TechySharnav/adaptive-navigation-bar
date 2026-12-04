@@ -19,6 +19,7 @@ import com.android.tools.smali.dexlib2.iface.reference.FieldReference
 private const val NAV = "Lapp/morphe/extension/youtube/patches/NavigationBarPatch;"
 private const val GLASS = "Lapp/morphe/extension/youtube/patches/YouTubeGlassNavigationBar;"
 private const val CAPSULE = "Lapp/morphe/extension/shared/ui/glass/GlassCapsuleDrawable;"
+private const val BACKDROP = "Lapp/morphe/extension/shared/ui/glass/GlassBackdrop;"
 private const val CANVAS = "Landroid/graphics/Canvas;"
 private const val PLAYER = "Lapp/morphe/extension/youtube/shared/PlayerType;"
 private const val HELPER = "Lio/github/sharnavm/adaptivebars/AdaptiveNavigationBar;"
@@ -28,7 +29,7 @@ private const val DRAWABLE = "Landroid/graphics/drawable/Drawable;"
 @Suppress("unused")
 val adaptiveNavigationBarPatch = patch(
     name = "Adaptive navigation bar blur (Android 12–13)",
-    description = "Experimental: restore browse blur including thumbnail previews; fade to the themed opaque background when the main player opens. Requires Morphe's Navigation bar patch.",
+    description = "Preserve live browse blur including thumbnail previews; fade to the themed opaque background when the main player opens. Requires Morphe's Navigation bar patch.",
     default = false,
 ) {
     compatibleWith(Compatibility(name = "YouTube", packageName = "com.google.android.youtube"))
@@ -71,13 +72,43 @@ val adaptiveNavigationBarPatch = patch(
         } ?: throw PatchException("Unsupported player state hook.")
 
         val blurBody = blur.implementation ?: throw PatchException("No blur implementation.")
+        val blurRefs = blurBody.instructions.mapNotNull {
+            (it as? ReferenceInstruction)?.reference as? MethodReference
+        }
+        val modernDraw = nav.methods.singleOrNull {
+            it.name == "drawNavigationBarBlurSource" &&
+                it.parameterTypes.map { p -> p.toString() } == listOf(VIEW, CANVAS) && it.returnType == "V"
+        }
+        // v2.4.0: the SDK 34 gate disabled all native blur on API 31–33.
+        // v2.5.0: the SDK 31 gate, player-motion check and recording guard
+        // allow blur there, but the new capture path filters video surfaces.
+        val modern = blurBody.instructions.any { it is NarrowLiteralInstruction && it.narrowLiteral == 31 } &&
+            blurRefs.any { it.definingClass == NAV && it.name == "isPlayerMovingOrCoveringBar" && it.returnType == "Z" } &&
+            blurRefs.any { it.definingClass == BACKDROP && it.name == "isRecording" && it.returnType == "Z" }
+        val legacy = modernDraw == null &&
+            blurBody.instructions.any { it is NarrowLiteralInstruction && it.narrowLiteral == 34 }
         if (blurBody.registerCount < 2 ||
             blurBody.instructions.none {
                 val ref = (it as? ReferenceInstruction)?.reference as? FieldReference
                 ref != null && ref.definingClass == "Landroid/os/Build\$VERSION;" && ref.name == "SDK_INT"
             } ||
-            blurBody.instructions.none { it is NarrowLiteralInstruction && it.narrowLiteral == 34 }) {
-            throw PatchException("Morphe's legacy Android blur guard has changed. Review before proceeding.")
+            (!modern && !legacy)) {
+            throw PatchException("Unsupported Morphe navigation blur policy. Expected v2.4.0 or v2.5.0 hooks.")
+        }
+        if (modern) {
+            val draw = modernDraw ?: throw PatchException("Missing Morphe v2.5.0 blur capture hook.")
+            val body = draw.implementation ?: throw PatchException("Missing blur capture implementation.")
+            val refs = body.instructions.mapNotNull {
+                (it as? ReferenceInstruction)?.reference as? MethodReference
+            }
+            if (body.registerCount < 3 ||
+                refs.none { it.definingClass == BACKDROP && it.name == "drawWithoutSurfaceViews" &&
+                    it.parameterTypes.map { p -> p.toString() } == listOf(CANVAS, VIEW) && it.returnType == "V" } ||
+                refs.none { it.definingClass == BACKDROP && it.name == "isRecording" && it.returnType == "Z" } ||
+                refs.none { it.definingClass == VIEW && it.name == "draw" &&
+                    it.parameterTypes.map { p -> p.toString() } == listOf(CANVAS) && it.returnType == "V" }) {
+                throw PatchException("Morphe's surface-filtered capture path changed. Review before proceeding.")
+            }
         }
 
         // Register only navigation capsules, leaving the original native drawable
@@ -160,20 +191,46 @@ val adaptiveNavigationBarPatch = patch(
         )
         capsuleDraw.addInstructions(indicatorIndex + 1, originalIndicatorCall)
 
-        // Only bypass the upstream policy on SDK 31–33. For all other versions,
-        // jump into precisely the original method, preserving Morphe behavior.
+        // Only override the translucent style on SDK 31–33. With v2.5.0,
+        // intersect our policy with Morphe's original gate: a positive adaptive
+        // result must not bypass its motion / nested backdrop recording checks.
+        // With v2.4.0, a positive result must bypass the original SDK 34 gate.
         blur.addInstructionsWithLabels(
             0,
             """
-                invoke-static {}, $HELPER->handlesRuntime()Z
+                invoke-static {}, $HELPER->usesAdaptivePolicy()Z
                 move-result v0
                 if-eqz v0, :upstream
                 invoke-static/range {p0 .. p0}, $HELPER->allowLegacyBlur(Z)Z
                 move-result v0
+                ${if (modern) "if-nez v0, :upstream" else ""}
                 return v0
             """,
             ExternalLabel("upstream", 0),
         )
+        if (modern) {
+            // Preserve v1.0.2's live View.draw capture while safely browsing,
+            // rather than switching our capsule to the copied/surface-filtered
+            // renderer. Keep the upstream nested-recording guard. The helper
+            // rechecks the adaptive gate at the actual capture, so a late state
+            // change cannot cause an unguarded draw. All other styles / APIs
+            // continue through the untouched official capture method.
+            modernDraw!!.addInstructionsWithLabels(
+                0,
+                """
+                    invoke-static {}, $HELPER->usesAdaptivePolicy()Z
+                    move-result v0
+                    if-eqz v0, :upstream
+                    invoke-static {}, $BACKDROP->isRecording()Z
+                    move-result v0
+                    if-nez v0, :skip
+                    invoke-static/range {p0 .. p1}, $HELPER->drawBrowseBlurSource($VIEW$CANVAS)V
+                    :skip
+                    return-void
+                """,
+                ExternalLabel("upstream", 0),
+            )
+        }
         container.addInstructions(0, "invoke-static/range {p0 .. p0}, $HELPER->registerContainer($VIEW)V")
         glassContainer.addInstructions(0, "invoke-static/range {p0 .. p0}, $HELPER->registerContainer($VIEW)V")
         pivot.addInstructions(0, "invoke-static/range {p0 .. p0}, $HELPER->registerPivot($VIEW)V")

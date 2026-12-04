@@ -38,6 +38,10 @@ public final class AdaptiveNavigationBar {
     private static final Paint GLASS_FALLBACK_PAINT = new Paint(Paint.ANTI_ALIAS_FLAG);
     private static Field capsulePathField, capsuleViewField;
     private static boolean loggedSoftwareGate, loggedWorkerGate;
+    // The v2.5.0 capture override is entered only on the UI thread. Suppress
+    // recursive native blur queries without changing the browsing state.
+    private static boolean drawingBrowseSource;
+    private static boolean browseCaptureFailed;
     private static Method appBackgroundColor;
     private static boolean themeLookupDone;
     private static String lastReason = "";
@@ -100,6 +104,11 @@ public final class AdaptiveNavigationBar {
         } catch (ReflectiveOperationException | LinkageError e) { fail(e); return false; }
     }
 
+    /** Scope the bytecode overrides to the original adaptive style and APIs. */
+    public static boolean usesAdaptivePolicy() {
+        return selected();
+    }
+
     private static boolean glassEnabled() {
         Bindings b = bindings();
         if (b == null) return false;
@@ -125,6 +134,7 @@ public final class AdaptiveNavigationBar {
 
     private static String blockReason(View bar) {
         if (!selected()) return "adaptive style not selected";
+        if (browseCaptureFailed) return "live browse capture failed";
         String playerReason = playerBlockReason();
         if (playerReason != null) return playerReason;
         if (bar == null) return "pivot not registered";
@@ -184,6 +194,7 @@ public final class AdaptiveNavigationBar {
             }
             return false;
         }
+        if (drawingBrowseSource) return false;
         View bar = pivot.get();
         long now = SystemClock.uptimeMillis();
         observe(bar, now);
@@ -195,6 +206,30 @@ public final class AdaptiveNavigationBar {
         }
         if (bar != null && POLICY.needsFrame(now)) bar.postInvalidateOnAnimation();
         return allowed;
+    }
+
+    /**
+     * v2.5.0 only: retain the original live native View.draw() source that
+     * v1.0.2 used while browsing. The injection checks GlassBackdrop.isRecording
+     * before calling us. Recheck the UI/player policy immediately before drawing
+     * and suppress re-entry; never capture a main player or a transition.
+     */
+    public static void drawBrowseBlurSource(View source, Canvas canvas) {
+        if (source == null || canvas == null || !allowLegacyBlur(canvas.isHardwareAccelerated())) return;
+        drawingBrowseSource = true;
+        try {
+            source.draw(canvas);
+        } catch (RuntimeException ex) {
+            // If the original renderer is incompatible on this device, fail
+            // closed until the app restarts, rather than repeatedly recapturing.
+            browseCaptureFailed = true;
+            POLICY.observe(false, SystemClock.uptimeMillis());
+            View bar = pivot.get();
+            if (bar != null) bar.postInvalidateOnAnimation();
+            Log.w(TAG, "Live browse blur capture failed; using opaque fallback", ex);
+        } finally {
+            drawingBrowseSource = false;
+        }
     }
 
     /** Called from the bottom bar container hook, including activity recreation. */
